@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # DBTITLE 1,00 setup title
 # MAGIC %md
 # MAGIC # 00 · Free Edition setup — catalog, landing volume, mock ERP (~2 min)
@@ -38,10 +42,11 @@ dbutils.widgets.text("catalog", "c360_free", "catalog name")
 # COMMAND ----------
 
 # DBTITLE 1,setup main
-import json
+import json, re
 
 CATALOG = dbutils.widgets.get("catalog").strip()
 assert CATALOG, "catalog name required"
+assert re.fullmatch(r"[A-Za-z0-9_]+", CATALOG), "catalog name must be letters/digits/underscore only"
 SCHEMA = "retail"
 
 # 1 · Catalog + schema (Free Edition provides managed storage — no external locations, no keys)
@@ -49,7 +54,7 @@ spark.sql(f"CREATE CATALOG IF NOT EXISTS `{CATALOG}` COMMENT 'c360 workshop (Fre
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{CATALOG}`.{SCHEMA}")
 
 # 2 · Landing volume: the governed "landing zone" (replaces external location + ADLS container)
-spark.sql(f"CREATE OR REPLACE VOLUME `{CATALOG}`.{SCHEMA}.landing COMMENT 'c360 landing zone: source files arrive here'")
+spark.sql(f"CREATE VOLUME IF NOT EXISTS `{CATALOG}`.{SCHEMA}.landing COMMENT 'c360 landing zone: source files arrive here'")
 LANDING = f"/Volumes/{CATALOG}/{SCHEMA}/landing"
 STAGING = f"{LANDING}/.staging/batch2"   # hidden (dot-prefix); notebook 02 copies it in to simulate new data
 
@@ -61,8 +66,8 @@ orders = gen_orders(all_users)
 # 4 · Mock ERP: stands in for Azure SQL dbo.orders (notebook 01 queries it "live", then snapshots it)
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{CATALOG}`.erp COMMENT 'Mock ERP (stands in for Azure SQL)'")
 (orders.write.mode("overwrite").option("overwriteSchema", "true")
-      .saveAsTable(f"`{CATALOG}`.erp.orders"))
-ERP_FQ = f"`{CATALOG}`.erp.orders"
+      .saveAsTable(f"{CATALOG}.erp.orders"))
+ERP_FQ = f"{CATALOG}.erp.orders"
 
 # 5 · Land batch-1 files; stage batch-2 (Auto Loader will only see batch 1 until notebook 02 lands the rest)
 write_landing_files(users1, gen_events(users1), LANDING)
