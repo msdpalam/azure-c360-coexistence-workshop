@@ -1,13 +1,15 @@
 # Databricks notebook source
+# DBTITLE 1,03 title
 # MAGIC %md
 # MAGIC # 03 · Predict churn and generate AI retention offers
 # MAGIC
-# MAGIC `churn_features` joins data that came from **three Azure systems** (CRM export, ERP database, app events).
+# MAGIC `churn_features` joins data from **three source systems** (CRM export, ERP orders, app events — arriving
+# MAGIC via the landing volume + mock ERP on this branch, via three Azure systems on `main`).
 # MAGIC Now we add what none of them can do alone:
 # MAGIC 1. Train a **churn model** (scikit-learn + MLflow), registered in **Unity Catalog**
 # MAGIC 2. Score every customer → `churn_predictions`
-# MAGIC 3. Pick the high-value customers at risk and have an **LLM write a personal retention message** (`ai_query`)
-# MAGIC 4. Publish `retention_targets`. Pattern 3 sends it back to Azure SQL for the CRM / marketing team.
+# MAGIC 3. Pick the high-value customers at risk and attach a **personal retention message** (Free Edition: warm SQL templates; the Azure branch uses an LLM via `ai_query`)
+# MAGIC 4. Publish `retention_targets`. The Azure branch sends it back to Azure SQL; Free Edition publishes it to Unity Catalog (notebook 04).
 
 # COMMAND ----------
 
@@ -102,52 +104,52 @@ display(spark.sql(f"""
 
 # COMMAND ----------
 
-# MAGIC %md ### 3 · Retention targets + AI-written offers (`ai_query`)
-# MAGIC The top 500 at-risk customers by spend get an offer tier. The top 20 also get a personal message written by
-# MAGIC an LLM (Foundation Model API), **in the customer's own language** (FR / ES / EN). We cap it at 20 rows because each row is one LLM call.
+# DBTITLE 1,retention md
+# MAGIC %md ### 3 · Retention targets + offer messages
+# MAGIC The top 500 at-risk customers by spend get an offer tier and a personal message **in the customer's own
+# MAGIC language** (FR / ES / EN). On the Azure branch an LLM writes each message (`ai_query` + Foundation Model
+# MAGIC APIs, capped at 20 rows because each row is one LLM call). Free Edition model access is limited, so here
+# MAGIC we generate warm template-based messages in SQL — same output shape, zero tokens.
 
 # COMMAND ----------
 
+# DBTITLE 1,retention targets SQL
+# Free Edition: template-based retention messages (the Azure branch uses ai_query + an LLM here).
 spark.sql(f"""
 CREATE OR REPLACE TABLE {FQ}.retention_targets
-COMMENT 'High-value customers predicted to churn, with offer tier and AI-written retention message. Served back to Azure SQL.'
+COMMENT 'High-value customers predicted to churn, with offer tier and retention message.'
 AS
 WITH ranked AS (
   SELECT *, ROW_NUMBER() OVER (ORDER BY total_amount DESC, churn_probability DESC) AS rnk
   FROM {FQ}.churn_predictions
   WHERE churn_prediction = 1
 ), targets AS (
-  SELECT *, CASE WHEN rnk <= 50 THEN 'VIP' WHEN rnk <= 200 THEN 'GOLD' ELSE 'SILVER' END AS offer_tier
+  SELECT *, CASE WHEN rnk <= 50 THEN 'VIP' WHEN rnk <= 200 THEN 'GOLD' ELSE 'SILVER' END AS offer_tier,
+         CASE WHEN rnk <= 50 THEN '25%' WHEN rnk <= 200 THEN '15%' ELSE '10%' END AS discount
   FROM ranked WHERE rnk <= 500
-), messages AS (
-  SELECT user_id,
-         ai_query('databricks-meta-llama-3-3-70b-instruct',
-           concat('You write customer retention messages for an online retailer. Write the message in ',
-                  CASE country WHEN 'FR' THEN 'French' WHEN 'SPAIN' THEN 'Spanish' ELSE 'English' END,
-                  '. Start with "', CASE country WHEN 'FR' THEN 'Bonjour' WHEN 'SPAIN' THEN 'Hola' ELSE 'Hi' END,
-                  ' ', firstname, ',". Two warm sentences, max 45 words, no subject line, no placeholders. ',
-                  'Thank them for their ', order_count, ' orders and offer ',
-                  CASE offer_tier WHEN 'VIP' THEN '25%' WHEN 'GOLD' THEN '15%' ELSE '10%' END,
-                  ' off their next order as a ', offer_tier, ' member. Output only the message.')) AS retention_message
-  FROM targets WHERE rnk <= 20
 )
-SELECT t.user_id, t.firstname, t.lastname, t.country, t.canal, t.order_count, t.total_amount,
-       t.days_since_last_activity, t.churn_probability, t.offer_tier, m.retention_message,
-       current_timestamp() AS scored_at
-FROM targets t LEFT JOIN messages m USING (user_id)
-""")
-
-display(spark.sql(f"""
-SELECT firstname, country, total_amount, churn_probability, offer_tier, retention_message
-FROM {FQ}.retention_targets WHERE retention_message IS NOT NULL
-ORDER BY total_amount DESC LIMIT 5
-"""))
+SELECT user_id, firstname, lastname, email, country, canal, platform, order_count, total_amount,
+       days_since_last_activity, churn_probability, offer_tier,
+       CASE country
+         WHEN 'FR'    THEN concat('Bonjour ', firstname, ' ! Merci pour vos ', order_count,
+                                  ' commandes — voici -', discount, ' sur votre prochaine commande. A tres vite !')
+         WHEN 'SPAIN' THEN concat('Hola ', firstname, '! Gracias por tus ', order_count,
+                                  ' pedidos: disfruta de un ', discount, ' en tu proximo pedido. Nos vemos pronto !')
+         ELSE              concat('Hi ', firstname, ', thanks for your ', order_count,
+                                  ' orders — here is ', discount, ' off your next one. See you soon !')
+       END AS retention_message
+FROM targets""")
+display(spark.sql(f"""SELECT firstname, lastname, country, offer_tier, total_amount, retention_message
+                      FROM {FQ}.retention_targets ORDER BY total_amount DESC LIMIT 10"""))
 
 # COMMAND ----------
 
+# DBTITLE 1,closing md
 # MAGIC %md
-# MAGIC ### 4 · Optional (2 min): ask in plain English
-# MAGIC **+ New → Genie space** → add `churn_predictions` and `churn_features` → ask:
-# MAGIC *"Which acquisition channel has the most revenue at risk?"*
+# MAGIC ### 4 · Optional (2 min): explore in plain SQL
+# MAGIC Cell 9 already answered "which acquisition channel has the most revenue at risk?" — try variations:
+# MAGIC `platform` instead of `canal`, or filter to a single `country`. (On the Azure branch this section suggests
+# MAGIC a **Genie space** over these tables — Genie isn't available on Free Edition.)
 # MAGIC
-# MAGIC **Next → notebook `04_publish_to_azure_sql`**: sends `retention_targets` back to Azure SQL.
+# MAGIC **Next → notebook `04_publish_to_azure_sql`**: publishes `retention_targets` for the business
+# MAGIC (Azure branch: back to Azure SQL; here: a Unity Catalog serving table).

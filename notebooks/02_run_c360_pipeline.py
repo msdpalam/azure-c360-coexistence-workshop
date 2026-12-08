@@ -1,14 +1,16 @@
 # Databricks notebook source
+# DBTITLE 1,02 title
 # MAGIC %md
 # MAGIC # 02 · Customer 360 pipeline (Lakeflow Spark Declarative Pipelines)
 # MAGIC
-# MAGIC The medallion pipeline from `dbdemos lakehouse-retail-c360`, reading straight from the Azure estate:
+# MAGIC The medallion pipeline from `dbdemos lakehouse-retail-c360`, reading straight from the landing zone
+# MAGIC (Azure branch: the Azure estate; **Free Edition: the UC volume + mock ERP**):
 # MAGIC
 # MAGIC | Layer | Table | Source |
 # MAGIC |---|---|---|
-# MAGIC | Bronze | `churn_users_bronze` | CRM JSON in **ADLS** `landing/crm/users/` (Auto Loader, incremental) |
-# MAGIC | Bronze | `churn_app_events` | App events CSV in **ADLS** `landing/app/events/` (Auto Loader, incremental) |
-# MAGIC | Bronze | `churn_orders_bronze` | ERP orders from **Azure SQL** (snapshot `orders_raw`, notebook 01) |
+# MAGIC | Bronze | `churn_users_bronze` | CRM JSON in the **UC volume** `landing/crm/users/` (Auto Loader, incremental) |
+# MAGIC | Bronze | `churn_app_events` | App events CSV in the **UC volume** `landing/app/events/` (Auto Loader, incremental) |
+# MAGIC | Bronze | `churn_orders_bronze` | ERP orders from the **mock ERP** (snapshot `orders_raw`, notebook 01) |
 # MAGIC | Silver | `churn_users`, `churn_orders` | cleaned, anonymized; expectations drop bad rows |
 # MAGIC | Gold | `churn_features` | one row per customer: CRM + ERP + app activity |
 # MAGIC
@@ -92,8 +94,20 @@ display(spark.sql(f"""
 
 # COMMAND ----------
 
+# DBTITLE 1,incremental md
 # MAGIC %md
-# MAGIC **Incremental ingestion:** in Cloud Shell run `python3 seed_c360.py --batch 2` (new CRM + app files land in ADLS),
-# MAGIC then **re-run this notebook**. Auto Loader reads **only the new files**: bronze goes from ~34K to ~69K customers.
+# MAGIC **Incremental ingestion:** run the cell below to "land" the staged batch-2 files into the volume
+# MAGIC (on the Azure branch they arrive via `python3 seed_c360.py --batch 2` from Cloud Shell),
+# MAGIC then **re-run this notebook**. Auto Loader reads **only the new files**: bronze goes from ~15K to ~30K customers.
 # MAGIC
-# MAGIC **Next → notebook `03_churn_ml_and_ai`.**
+# MAGIC **Next → notebook `03_churn_ml_and_ai`** (after the incremental re-run).
+
+# COMMAND ----------
+
+# DBTITLE 1,land batch 2
+# Simulate new data arriving in the landing zone: copy the staged batch-2 files into the volume.
+# On the Azure branch the same effect comes from `python3 seed_c360.py --batch 2` in Cloud Shell.
+dbutils.fs.cp(f"{STAGING}/crm", f"{LANDING}/crm", True)
+dbutils.fs.cp(f"{STAGING}/app", f"{LANDING}/app", True)
+print("batch-2 files landed — Auto Loader will pick up ONLY these new files on the next update.")
+print("Now re-run this notebook (Run all) and watch bronze go from ~15K to ~30K customers.")

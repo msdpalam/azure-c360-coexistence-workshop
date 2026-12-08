@@ -1,144 +1,96 @@
 # Databricks notebook source
+# DBTITLE 1,00 setup title
 # MAGIC %md
-# MAGIC # 00 · Connect Databricks to your Azure estate (Unity Catalog setup, ~3 min)
+# MAGIC # 00 · Free Edition setup — catalog, landing volume, mock ERP (~2 min)
 # MAGIC
-# MAGIC **Fill in the 6 widgets above** with the values `setup.sh` printed (re-print them any time with `./show_values.sh`),
-# MAGIC then click **Run all**. This notebook creates:
+# MAGIC This is the **Free Edition** variant of the workshop (branch `free-edition`). The Azure branch (`main`)
+# MAGIC connects Databricks to a real Azure estate. Free Edition has no bring-your-own cloud storage and restricts
+# MAGIC outbound internet, so the Azure pieces are replaced with Unity Catalog-native equivalents —
+# MAGIC **the pipeline, medallion layers, and ML flow you run afterward are identical**:
+# MAGIC
+# MAGIC | Azure branch (`main`) | Free Edition (this branch) | What you still learn |
+# MAGIC |---|---|---|
+# MAGIC | Access Connector + storage credential + external locations | Managed **UC volume** | governed landing zone |
+# MAGIC | ADLS Gen2 containers | **Volume paths** under `/Volumes` | file-based (Auto Loader) ingestion |
+# MAGIC | Azure SQL `dbo.orders` via Lakehouse Federation | **Mock ERP schema** `<catalog>.erp` | the same query-then-snapshot pattern |
+# MAGIC | `seed_c360.py` from Cloud Shell | **Synthetic data generated in Spark** (`_datagen`) | identical table shapes |
+# MAGIC
+# MAGIC Keep the default catalog name (or set your own), then click **Run all**. This notebook creates:
 # MAGIC
 # MAGIC | # | Object | What it is for |
 # MAGIC |---|---|---|
-# MAGIC | 1 | Secret scope `<catalog>` | stores the Azure SQL password (never in code) |
-# MAGIC | 2 | Storage credential `<catalog>_cred` | your **Access Connector** (managed identity). No keys! |
-# MAGIC | 3 | External locations `<catalog>_landing`, `<catalog>_unity` | governed access to the ADLS containers |
-# MAGIC | 4 | Catalog `<catalog>` + schema `retail` | where all workshop tables live (managed storage in **your** ADLS) |
-# MAGIC | 5 | Connection + foreign catalog `<catalog>_erp` | **Lakehouse Federation** to Azure SQL (the ERP) |
-# MAGIC
-# MAGIC Requirements: serverless compute, plus permission to create storage credentials, external locations, connections and
-# MAGIC catalogs. Workspace admins usually have these; otherwise ask a metastore admin. See README → Prerequisites.
+# MAGIC | 1 | Catalog `c360_free` + schema `retail` | where all workshop tables live |
+# MAGIC | 2 | Managed volume `landing` | the governed landing zone files "arrive" in |
+# MAGIC | 3 | Schema `erp` + table `orders` | the mock ERP (stands in for Azure SQL) |
+# MAGIC | 4 | Batch-1 CRM (JSON) + app events (CSV) files | Auto Loader input for the pipeline |
+# MAGIC | 5 | Staged batch-2 files | notebook 02 "lands" them to demo incremental ingestion |
 
 # COMMAND ----------
 
-dbutils.widgets.text("access_connector_id", "", "1. access_connector_id")
-dbutils.widgets.text("storage_account", "", "2. storage_account")
-dbutils.widgets.text("sql_host", "", "3. sql_host")
-dbutils.widgets.text("sql_db", "retail_erp", "4. sql_db")
-dbutils.widgets.text("sql_user", "c360admin", "5. sql_user")
-dbutils.widgets.text("sql_password", "", "6. sql_password (blank on re-runs)")
-dbutils.widgets.text("catalog", "", "(optional) catalog name")
+# DBTITLE 1,widget
+dbutils.widgets.text("catalog", "c360_free", "catalog name")
 
 # COMMAND ----------
 
-import json, time
-from databricks.sdk import WorkspaceClient
-
-w = WorkspaceClient()
-v = {k: dbutils.widgets.get(k).strip() for k in
-     ["access_connector_id", "storage_account", "sql_host", "sql_db", "sql_user", "sql_password", "catalog"]}
-missing = [k for k in ["access_connector_id", "storage_account", "sql_host"] if not v[k]]
-assert not missing, f"Fill in the widgets first: {missing} (run ./show_values.sh in Cloud Shell)"
-
-storage = v["storage_account"]
-suffix = storage.replace("stc360", "") or storage[-6:]
-CATALOG = v["catalog"] or f"c360_{suffix}"                  # unique per attendee (shared metastores!)
-CRED, LOC_LANDING, LOC_UNITY = f"{CATALOG}_cred", f"{CATALOG}_landing", f"{CATALOG}_unity"
-CONN, FOREIGN, SCOPE = f"{CATALOG}_sql_conn", f"{CATALOG}_erp", CATALOG
-LANDING = f"abfss://landing@{storage}.dfs.core.windows.net"
-UNITY = f"abfss://unity@{storage}.dfs.core.windows.net"
-results = []
-print("Catalog for this workshop:", CATALOG)
+# DBTITLE 1,load datagen helpers
+# MAGIC %run ./_datagen
 
 # COMMAND ----------
 
-# MAGIC %md ### 1 · Secret scope with the Azure SQL password
+# DBTITLE 1,setup main
+import json
 
-# COMMAND ----------
+CATALOG = dbutils.widgets.get("catalog").strip()
+assert CATALOG, "catalog name required"
+SCHEMA = "retail"
 
-if SCOPE not in [s.name for s in w.secrets.list_scopes()]:
-    w.secrets.create_scope(scope=SCOPE)
-if v["sql_password"]:
-    w.secrets.put_secret(scope=SCOPE, key="sql_password", string_value=v["sql_password"])
-else:  # re-run: keep the password stored the first time
-    assert "sql_password" in [k.key for k in w.secrets.list_secrets(SCOPE)], "Fill in the sql_password widget."
-results.append(("Secret scope", f"{SCOPE} (key sql_password)", "✅"))
+# 1 · Catalog + schema (Free Edition provides managed storage — no external locations, no keys)
+spark.sql(f"CREATE CATALOG IF NOT EXISTS `{CATALOG}` COMMENT 'c360 workshop (Free Edition)'")
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{CATALOG}`.{SCHEMA}")
 
-# COMMAND ----------
+# 2 · Landing volume: the governed "landing zone" (replaces external location + ADLS container)
+spark.sql(f"CREATE OR REPLACE VOLUME `{CATALOG}`.{SCHEMA}.landing COMMENT 'c360 landing zone: source files arrive here'")
+LANDING = f"/Volumes/{CATALOG}/{SCHEMA}/landing"
+STAGING = f"{LANDING}/.staging/batch2"   # hidden (dot-prefix); notebook 02 copies it in to simulate new data
 
-# MAGIC %md ### 2 · Storage credential = your Access Connector (managed identity)
+# 3 · Generate the dataset (same shapes as the dbdemos c360 data on the Azure branch)
+users1, users2 = gen_users(1), gen_users(2)
+all_users = users1.unionByName(users2)
+orders = gen_orders(all_users)
 
-# COMMAND ----------
+# 4 · Mock ERP: stands in for Azure SQL dbo.orders (notebook 01 queries it "live", then snapshots it)
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{CATALOG}`.erp COMMENT 'Mock ERP (stands in for Azure SQL)'")
+(orders.write.mode("overwrite").option("overwriteSchema", "true")
+      .saveAsTable(f"`{CATALOG}`.erp.orders"))
+ERP_FQ = f"`{CATALOG}`.erp.orders"
 
-existing = [c["name"] for c in w.api_client.do("GET", "/api/2.1/unity-catalog/storage-credentials").get("storage_credentials", [])]
-if CRED not in existing:
-    w.api_client.do("POST", "/api/2.1/unity-catalog/storage-credentials", body={
-        "name": CRED, "comment": "c360 workshop: Access Connector managed identity",
-        "azure_managed_identity": {"access_connector_id": v["access_connector_id"]}})
-results.append(("Storage credential", CRED, "✅"))
+# 5 · Land batch-1 files; stage batch-2 (Auto Loader will only see batch 1 until notebook 02 lands the rest)
+write_landing_files(users1, gen_events(users1), LANDING)
+write_landing_files(users2, gen_events(users2), STAGING)
 
-# COMMAND ----------
-
-# MAGIC %md ### 3 · External locations on the ADLS containers
-# MAGIC The role assignment from `setup.sh` can take a few minutes to become effective, so this cell retries.
-
-# COMMAND ----------
-
-def with_retry(fn, what, tries=10, wait=30):
-    for i in range(1, tries + 1):
-        try:
-            return fn()
-        except Exception as e:
-            if i == tries:
-                raise
-            print(f"  {what}: not ready yet ({str(e)[:120]}…), retry {i}/{tries - 1} in {wait}s")
-            time.sleep(wait)
-
-for name, url in [(LOC_LANDING, LANDING + "/"), (LOC_UNITY, UNITY + "/")]:
-    with_retry(lambda: spark.sql(f"CREATE EXTERNAL LOCATION IF NOT EXISTS `{name}` URL '{url}' "
-                                 f"WITH (STORAGE CREDENTIAL `{CRED}`) COMMENT 'c360 workshop'"), name)
-    results.append(("External location", f"{name} → {url}", "✅"))
-
-n_files = len(with_retry(lambda: dbutils.fs.ls(f"{LANDING}/crm/users/"), "list ADLS"))
-results.append(("ADLS read check", f"{n_files} CRM files in landing/crm/users", "✅" if n_files else "⚠️ run seed_c360.py --batch 1"))
-
-# COMMAND ----------
-
-# MAGIC %md ### 4 · Catalog (managed storage in your own ADLS) + schema
-
-# COMMAND ----------
-
-spark.sql(f"CREATE CATALOG IF NOT EXISTS `{CATALOG}` MANAGED LOCATION '{UNITY}/' COMMENT 'c360 coexistence workshop'")
-spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{CATALOG}`.retail")
-results.append(("Catalog + schema", f"{CATALOG}.retail", "✅"))
-
-# COMMAND ----------
-
-# MAGIC %md ### 5 · Lakehouse Federation to Azure SQL (password read from the secret)
-
-# COMMAND ----------
-
-spark.sql(f"""CREATE CONNECTION IF NOT EXISTS `{CONN}` TYPE sqlserver
-  OPTIONS (host '{v["sql_host"]}', port '1433', user '{v["sql_user"]}', password secret('{SCOPE}', 'sql_password'))
-  COMMENT 'Azure SQL Database: retail ERP'""")
-spark.sql(f"CREATE FOREIGN CATALOG IF NOT EXISTS `{FOREIGN}` USING CONNECTION `{CONN}` OPTIONS (database '{v['sql_db']}')")
-orders = with_retry(lambda: spark.sql(f"SELECT COUNT(*) AS n FROM `{FOREIGN}`.dbo.orders").first()["n"], "query Azure SQL", tries=4)
-results.append(("Federation → Azure SQL", f"{FOREIGN}.dbo.orders = {orders:,} rows", "✅"))
-
-# COMMAND ----------
-
-# MAGIC %md ### 6 · Save the settings for the next notebooks
-
-# COMMAND ----------
-
+# 6 · Save the settings for the next notebooks (same mechanism as the Azure branch)
 user = spark.sql("SELECT current_user()").first()[0]
-cfg = {"catalog": CATALOG, "landing": LANDING, "foreign_catalog": FOREIGN, "secret_scope": SCOPE,
-       "sql_host": v["sql_host"], "sql_db": v["sql_db"], "sql_user": v["sql_user"], "storage_account": storage}
-with open(f"/Workspace/Users/{user}/.c360_workshop_config.json", "w") as f:
-    json.dump(cfg, f, indent=2)
-results.append(("Settings saved", f"/Workspace/Users/{user}/.c360_workshop_config.json", "✅"))
-display(spark.createDataFrame(results, "step string, object string, status string"))
+cfg = {"catalog": CATALOG, "landing": LANDING, "erp": ERP_FQ, "staging": STAGING}
+CONFIG_PATH = f"/Workspace/Users/{user}/.c360_workshop_config.json"
+json.dump(cfg, open(CONFIG_PATH, "w"))
+print("saved settings →", CONFIG_PATH)
 
 # COMMAND ----------
 
+# DBTITLE 1,ERP summary
+display(spark.sql(f"""
+  SELECT (SELECT COUNT(*) FROM {ERP_FQ})                          AS erp_orders,
+         (SELECT COUNT(DISTINCT user_id) FROM {ERP_FQ})           AS erp_customers,
+         (SELECT COUNT(*) FROM {ERP_FQ} WHERE amount > 500)       AS big_orders,
+         (SELECT ROUND(SUM(amount), 0) FROM {ERP_FQ})             AS total_revenue"""))
+
+# COMMAND ----------
+
+# DBTITLE 1,closing notes
 # MAGIC %md
-# MAGIC ✅ **All green?** Open **Catalog Explorer**: you now see `<catalog>` (yours, empty for now) and `<catalog>_erp` (Azure SQL, live).
+# MAGIC ### What landed in the volume
+# MAGIC 👉 *Catalog Explorer → `c360_free` → `retail` → `landing` (volume): you'll see `crm/users` JSON and `app/events` CSV files — exactly the layout Auto Loader will read in notebook 02.* Batch 2 is hidden under `.staging` until you land it.
+# MAGIC
+# MAGIC ✅ **All green?** Catalog Explorer shows `c360_free` (with `retail` and `erp` schemas) and the `landing` volume.
 # MAGIC
 # MAGIC **Next → notebook `01_federation_erp_orders`.**
